@@ -1,26 +1,27 @@
-package main
+package stub
 
 import (
-	"fmt"
-	"os"
-	"strings"
-	"time"
-
-	log "github.com/sirupsen/logrus"
-	"gopkg.in/alecthomas/kingpin.v2"
+	"github.com/enekofb/cloudformation-operator/pkg/apis/cloudformation/v1alpha1"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/cloudformation"
 	"github.com/aws/aws-sdk-go/service/cloudformation/cloudformationiface"
 
-	"k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-	"k8s.io/client-go/tools/clientcmd"
+	clientset "github.com/enekofb/cloudformation-operator/pkg/client/clientset/versioned"
 
-	"github.com/linki/cloudformation-operator/pkg/apis/cloudformation/v1alpha1"
-	clientset "github.com/linki/cloudformation-operator/pkg/client/clientset/versioned"
+	"github.com/operator-framework/operator-sdk/pkg/sdk/handler"
+	"github.com/operator-framework/operator-sdk/pkg/sdk/types"
+
+	log "github.com/sirupsen/logrus"
+	"k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"os"
+	"k8s.io/client-go/tools/clientcmd"
+	"fmt"
+	"time"
+	"strings"
 )
 
 const (
@@ -28,91 +29,142 @@ const (
 	ownerTagValue = "cloudformation.linki.space/operator"
 )
 
-var (
+
+type Handler struct {
+	cf cloudformationiface.CloudFormationAPI
+	kube *clientset.Clientset
+	params *Params
+}
+
+type Params struct {
 	master     string
 	kubeconfig string
 	region     string
-	interval   time.Duration
 	dryRun     bool
 	debug      bool
 	version    string
-)
-
-func init() {
-	kingpin.Flag("master", "The address of the Kubernetes cluster to target").StringVar(&master)
-	kingpin.Flag("kubeconfig", "Path to a kubeconfig file").StringVar(&kubeconfig)
-	kingpin.Flag("region", "The AWS region to use").StringVar(&region)
-	kingpin.Flag("interval", "Interval between Stack synchronisations").Default("10m").DurationVar(&interval)
-	kingpin.Flag("dry-run", "If true, don't actually do anything.").BoolVar(&dryRun)
-	kingpin.Flag("debug", "Enable debug logging.").BoolVar(&debug)
 }
 
-func main() {
-	kingpin.Version(version)
-	kingpin.Parse()
+func NewHandler(params *Params) handler.Handler {
+	handler := &Handler{}
 
-	if debug {
-		log.SetLevel(log.DebugLevel)
-	}
+	handler.params = params
 
-	if dryRun {
-		log.Infof("Dry run enabled. I won't change anything.")
-	}
-
-	svc := cloudformation.New(session.New(), &aws.Config{
-		Region: aws.String(region),
+	handler.cf = cloudformation.New(session.New(), &aws.Config{
+		Region: aws.String(handler.params.region),
 	})
 
-	client, err := newClient()
+
+	client,error := newKubeClient(handler.params.kubeconfig, handler.params.master)
+
+	if(error != nil ){
+		log.Fatal(error)
+	}
+
+	handler.kube = client
+	return handler
+}
+
+func NewParams(region string, kubeconfig string,
+	dryRun bool, master string) *Params {
+
+	params := &Params{}
+	params.region = region
+	params.kubeconfig = kubeconfig
+	params.dryRun = dryRun
+	params.master = master
+
+	return params
+}
+
+
+
+func newKubeClient(kubeconfig string, master string) (*clientset.Clientset, error) {
+	if kubeconfig == "" {
+		if _, err := os.Stat(clientcmd.RecommendedHomeFile); err == nil {
+			kubeconfig = clientcmd.RecommendedHomeFile
+		}
+	}
+
+	config, err := clientcmd.BuildConfigFromFlags(master, kubeconfig)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 
-	for {
-		fmt.Println("current stacks:")
-		currentStacks := getCurrentStacks(svc)
-		for _, stack := range currentStacks {
-			fmt.Printf("  %s (%s)\n", aws.StringValue(stack.StackName), aws.StringValue(stack.StackId))
-		}
+	log.Infof("Targeting cluster at %s", config.Host)
 
-		fmt.Println("desired stacks:")
-		desiredStacks := getDesiredStacks(client)
-		for _, stack := range desiredStacks.Items {
-			fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
-		}
-
-		fmt.Println("matching stacks:")
-		matchingStacks := getMatchingStacks(currentStacks, desiredStacks)
-		for _, stack := range matchingStacks.Items {
-			fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
-		}
-
-		fmt.Println("superfluous stacks:")
-		superfluousStacks := getSuperfluousStacks(currentStacks, desiredStacks)
-		for _, stack := range superfluousStacks {
-			fmt.Printf("  %s (%s)\n", aws.StringValue(stack.StackName), aws.StringValue(stack.StackId))
-		}
-
-		fmt.Println("missing stacks:")
-		missingStacks := getMissingStacks(currentStacks, desiredStacks)
-		for _, stack := range missingStacks.Items {
-			fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
-		}
-
-		for _, stack := range matchingStacks.Items {
-			updateStack(svc, client, stack)
-		}
-
-		for _, stack := range superfluousStacks {
-			deleteStack(svc, stack)
-		}
-
-		for _, stack := range missingStacks.Items {
-			createStack(svc, client, stack)
-		}
-
-		time.Sleep(interval)
+	client, err := clientset.NewForConfig(config)
+	if err != nil {
+		return nil, err
 	}
+
+	return client, nil
+}
+
+
+func (h *Handler) Handle(ctx types.Context, event types.Event) error {
+	switch o := event.Object.(type) {
+	case *v1alpha1.Stack:
+
+		err:= h.handlStackEvent(o)
+
+		if err != nil && !errors.IsAlreadyExists(err) {
+			log.Errorf("Failed to  process event: %v", err)
+			return err
+		}
+
+	}
+	return nil
+}
+
+
+func (h *Handler) handlStackEvent(stack *v1alpha1.Stack ) error{
+	svc:= h.cf
+	client:=h.kube
+	dryRun:=h.params.dryRun
+	fmt.Println("current stacks:")
+	currentStacks := getCurrentStacks(svc)
+	for _, stack := range currentStacks {
+		fmt.Printf("  %s (%s)\n", aws.StringValue(stack.StackName), aws.StringValue(stack.StackId))
+	}
+
+	fmt.Println("desired stacks:")
+	desiredStacks := getDesiredStacks(client)
+	for _, stack := range desiredStacks.Items {
+		fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
+	}
+
+	fmt.Println("matching stacks:")
+	matchingStacks := getMatchingStacks(currentStacks, desiredStacks)
+	for _, stack := range matchingStacks.Items {
+		fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
+	}
+
+	fmt.Println("superfluous stacks:")
+	superfluousStacks := getSuperfluousStacks(currentStacks, desiredStacks)
+	for _, stack := range superfluousStacks {
+		fmt.Printf("  %s (%s)\n", aws.StringValue(stack.StackName), aws.StringValue(stack.StackId))
+	}
+
+	fmt.Println("missing stacks:")
+	missingStacks := getMissingStacks(currentStacks, desiredStacks)
+	for _, stack := range missingStacks.Items {
+		fmt.Printf("  %s/%s\n", stack.Namespace, stack.Name)
+	}
+
+	for _, stack := range matchingStacks.Items {
+		updateStack(svc, client, stack,dryRun)
+	}
+
+	for _, stack := range superfluousStacks {
+		deleteStack(svc, stack,dryRun)
+	}
+
+	for _, stack := range missingStacks.Items {
+		createStack(svc, client, stack,dryRun)
+	}
+
+	return nil
 }
 
 func getCurrentStacks(svc cloudformationiface.CloudFormationAPI) []*cloudformation.Stack {
@@ -199,7 +251,7 @@ func getMissingStacks(current []*cloudformation.Stack, desired *v1alpha1.StackLi
 	return stackList
 }
 
-func createStack(svc cloudformationiface.CloudFormationAPI, client clientset.Interface, stack v1alpha1.Stack) {
+func createStack(svc cloudformationiface.CloudFormationAPI, client clientset.Interface, stack v1alpha1.Stack, dryRun bool) {
 	fmt.Printf("creating stack: %s\n", stack.Name)
 
 	if dryRun {
@@ -257,7 +309,7 @@ func createStack(svc cloudformationiface.CloudFormationAPI, client clientset.Int
 	}
 }
 
-func updateStack(svc cloudformationiface.CloudFormationAPI, client clientset.Interface, stack v1alpha1.Stack) {
+func updateStack(svc cloudformationiface.CloudFormationAPI, client clientset.Interface, stack v1alpha1.Stack, dryRun bool) {
 	fmt.Printf("updating stack: %s\n", stack.Name)
 
 	if dryRun {
@@ -313,7 +365,7 @@ func updateStack(svc cloudformationiface.CloudFormationAPI, client clientset.Int
 	}
 }
 
-func deleteStack(svc cloudformationiface.CloudFormationAPI, stack *cloudformation.Stack) {
+func deleteStack(svc cloudformationiface.CloudFormationAPI, stack *cloudformation.Stack,dryRun bool) {
 	fmt.Printf("deleting stack: %s\n", aws.StringValue(stack.StackName))
 
 	if dryRun {
@@ -360,26 +412,4 @@ func getStack(svc cloudformationiface.CloudFormationAPI, name string) *cloudform
 	}
 
 	return resp.Stacks[0]
-}
-
-func newClient() (*clientset.Clientset, error) {
-	if kubeconfig == "" {
-		if _, err := os.Stat(clientcmd.RecommendedHomeFile); err == nil {
-			kubeconfig = clientcmd.RecommendedHomeFile
-		}
-	}
-
-	config, err := clientcmd.BuildConfigFromFlags(master, kubeconfig)
-	if err != nil {
-		return nil, err
-	}
-
-	log.Infof("Targeting cluster at %s", config.Host)
-
-	client, err := clientset.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
-
-	return client, nil
 }

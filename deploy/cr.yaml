@@ -1,7 +1,7 @@
-apiVersion: cloudformation.linki.space/v1alpha1
-kind: Stack
+apiVersion: "stacks.cloudformation.linki.space/v1alpha1"
+kind: "Stack"
 metadata:
-  name: my-bucket
+  name: "stack-example"
 spec:
   template: |
     ---
@@ -13,3 +13,4 @@ spec:
         Properties:
           VersioningConfiguration:
             Status: Suspended
+
